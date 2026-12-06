@@ -20,9 +20,12 @@ import java.util.List;
 
 /**
  * Displays live RTT, Min/Avg RTT, Jitter, Packet Loss, and a 30-sample RTT sparkline
- * for the currently selected Peer.
+ * for the currently selected Peer, including explicit UNREACHABLE and OFFLINE states.
  */
 public final class HealthMonitorPanel extends JPanel implements LatencyStatsListener {
+
+    private static final Color COLOR_OK = new Color(21, 128, 61);
+    private static final Color COLOR_DANGER = new Color(185, 28, 28);
 
     private final JLabel targetLabel = new JLabel("Select a peer from the table to monitor RTT");
     private final JLabel lastRttLabel = new JLabel("Last: -");
@@ -34,6 +37,8 @@ public final class HealthMonitorPanel extends JPanel implements LatencyStatsList
     private final SparklineCanvas sparkline = new SparklineCanvas();
 
     private volatile String activePeerUuid;
+    private volatile String activePeerHeader = "";
+    private boolean activePeerOffline = false;
 
     public HealthMonitorPanel() {
         setLayout(new BorderLayout(8, 8));
@@ -57,8 +62,11 @@ public final class HealthMonitorPanel extends JPanel implements LatencyStatsList
 
     public void showSelectedPeer(PeerInfo peer, LatencyStats initialStats) {
         SwingUtilities.invokeLater(() -> {
+            activePeerOffline = false;
             if (peer == null) {
                 activePeerUuid = null;
+                activePeerHeader = "";
+                targetLabel.setForeground(Color.BLACK);
                 targetLabel.setText("Select a peer from the table to monitor RTT");
                 resetLabels();
                 sparkline.setSamples(List.of());
@@ -66,14 +74,38 @@ public final class HealthMonitorPanel extends JPanel implements LatencyStatsList
             }
             activePeerUuid = peer.nodeUuid();
             if (peer.udpPort() <= 0) {
-                targetLabel.setText(peer.hostname() + " (Manual IP — UDP Ping unavailable until Beacon)");
+                activePeerHeader = peer.hostname() + " (Manual IP — UDP Ping unavailable until Beacon)";
+                targetLabel.setForeground(Color.DARK_GRAY);
+                targetLabel.setText(activePeerHeader);
                 resetLabels();
                 sparkline.setSamples(List.of());
                 return;
             }
-            targetLabel.setText("Monitoring: " + peer.hostname() + " [" + peer.shortUuid()
-                    + "] UDP :" + peer.udpPort() + " (" + peer.status().getDisplayName() + ")");
+            activePeerHeader = "Monitoring: " + peer.hostname() + " [" + peer.shortUuid()
+                    + "] UDP :" + peer.udpPort() + " (" + peer.status().getDisplayName() + ")";
+            targetLabel.setForeground(Color.BLACK);
+            targetLabel.setText(activePeerHeader);
             renderStats(initialStats);
+        });
+    }
+
+    /**
+     * Keeps an explicit red OFFLINE / INACTIVE status visible when the monitored peer
+     * disappears due to kill -9 (6s TTL) or graceful BYE.
+     */
+    public void markPeerOffline(PeerInfo peer, String reason) {
+        if (peer == null) {
+            return;
+        }
+        SwingUtilities.invokeLater(() -> {
+            if (peer.nodeUuid().equals(activePeerUuid)) {
+                activePeerOffline = true;
+                targetLabel.setForeground(COLOR_DANGER);
+                targetLabel.setText("● OFFLINE / INACTIVE: " + peer.hostname() + " [" + peer.shortUuid()
+                        + "] — " + reason);
+                lastRttLabel.setForeground(COLOR_DANGER);
+                lastRttLabel.setText("Last: OFFLINE");
+            }
         });
     }
 
@@ -91,6 +123,7 @@ public final class HealthMonitorPanel extends JPanel implements LatencyStatsList
 
     private void resetLabels() {
         lastRttLabel.setText("Last: -");
+        lastRttLabel.setForeground(Color.BLACK);
         minRttLabel.setText("Min: -");
         avgRttLabel.setText("Avg: -");
         jitterLabel.setText("Jitter: -");
@@ -104,15 +137,30 @@ public final class HealthMonitorPanel extends JPanel implements LatencyStatsList
             resetLabels();
             return;
         }
-        lastRttLabel.setText(stats.lastRttMs() < 0
-                ? "Last: TIMEOUT"
-                : String.format("Last: %.2f ms", stats.lastRttMs()));
-        lastRttLabel.setForeground(stats.lastRttMs() < 0 ? new Color(185, 28, 28) : Color.BLACK);
+        boolean timedOut = stats.sentCount() > 0 && stats.lastRttMs() < 0;
+        if (!activePeerOffline) {
+            if (timedOut) {
+                targetLabel.setForeground(COLOR_DANGER);
+                targetLabel.setText("⚠ UNREACHABLE / TIMEOUT: " + activePeerHeader);
+                lastRttLabel.setText("Last: TIMEOUT");
+                lastRttLabel.setForeground(COLOR_DANGER);
+            } else {
+                targetLabel.setForeground(Color.BLACK);
+                if (!activePeerHeader.isEmpty()) {
+                    targetLabel.setText(activePeerHeader);
+                }
+                lastRttLabel.setText(stats.lastRttMs() < 0
+                        ? "Last: -"
+                        : String.format("Last: %.2f ms", stats.lastRttMs()));
+                lastRttLabel.setForeground(Color.BLACK);
+            }
+        }
+
         minRttLabel.setText(stats.minRttMs() < 0 ? "Min: -" : String.format("Min: %.2f ms", stats.minRttMs()));
         avgRttLabel.setText(stats.avgRttMs() < 0 ? "Avg: -" : String.format("Avg: %.2f ms", stats.avgRttMs()));
         jitterLabel.setText(String.format("Jitter: %.2f ms", stats.jitterMs()));
         lossLabel.setText(String.format("Loss: %.1f%%", stats.packetLossPercent()));
-        lossLabel.setForeground(stats.packetLossPercent() > 0.0 ? new Color(185, 28, 28) : new Color(21, 128, 61));
+        lossLabel.setForeground(stats.packetLossPercent() > 0.0 ? COLOR_DANGER : COLOR_OK);
         countsLabel.setText("Sent/Recv: " + stats.sentCount() + " / " + stats.receivedCount());
         sparkline.setSamples(stats.recentRttsMs());
     }

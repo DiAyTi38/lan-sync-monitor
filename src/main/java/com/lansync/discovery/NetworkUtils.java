@@ -8,8 +8,10 @@ import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Discovers real LAN IPv4 network interfaces while filtering out virtual/tunnel adapters.
@@ -104,6 +106,28 @@ public final class NetworkUtils {
             throw new SocketException("No active IPv4 network interface available");
         }
         return options.get(0);
+    }
+
+    /**
+     * Returns all IPv4 addresses currently assigned to this host (including loopback 127.0.0.1),
+     * used to filter out peers running on the same physical machine when desired.
+     */
+    public static Set<InetAddress> getAllLocalIpv4Addresses() {
+        Set<InetAddress> addresses = new HashSet<>();
+        addresses.add(InetAddress.getLoopbackAddress());
+        try {
+            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                for (InterfaceAddress ifAddr : nif.getInterfaceAddresses()) {
+                    InetAddress addr = ifAddr.getAddress();
+                    if (addr instanceof Inet4Address) {
+                        addresses.add(addr);
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+            // Best-effort local address enumeration
+        }
+        return Collections.unmodifiableSet(addresses);
     }
 
     static boolean isVirtualInterface(NetworkInterface nif) {

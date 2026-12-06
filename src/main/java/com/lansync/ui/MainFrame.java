@@ -27,7 +27,6 @@ import javax.swing.JLabel;
 import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JSplitPane;
-import javax.swing.JTabbedPane;
 import javax.swing.JTextField;
 import java.awt.BorderLayout;
 import java.awt.Dimension;
@@ -171,6 +170,13 @@ public final class MainFrame extends JFrame {
             }
             healthMonitorPanel.showSelectedPeer(selected, latencyMonitor.getStats(selected.nodeUuid()));
         });
+
+        peerTablePanel.setPeerRemovedListener((removedPeer, reason) -> {
+            if (removedPeer.nodeUuid().equals(latencyMonitor.getActiveTargetPeerUuid())) {
+                latencyMonitor.stopMonitoring();
+            }
+            healthMonitorPanel.markPeerOffline(removedPeer, reason);
+        });
     }
 
     private void buildLayout(int tcpPort, int udpPort, NetworkInterfaceOption initialIf) {
@@ -208,7 +214,10 @@ public final class MainFrame extends JFrame {
         netBar.add(interfaceCombo);
 
         JButton refreshIfBtn = new JButton("Refresh");
-        refreshIfBtn.addActionListener(e -> populateInterfaces(discoveryService.getActiveInterface()));
+        refreshIfBtn.addActionListener(e -> {
+            populateInterfaces(discoveryService.getActiveInterface());
+            peerTablePanel.refreshLocalAddresses();
+        });
         netBar.add(refreshIfBtn);
 
         netBar.add(new JLabel("Discovery:"));
@@ -224,8 +233,8 @@ public final class MainFrame extends JFrame {
         topWrapper.add(netBar);
         add(topWrapper, BorderLayout.NORTH);
 
-        // Right column: Health Monitor (top) + Tabs for File Transfer & Clipboard Sync (bottom)
-        JTabbedPane actionTabs = new JTabbedPane();
+        // Right column: Health Monitor (top) + Button-styled Tabs for File Transfer & Clipboard Sync (bottom)
+        ModeTabPanel actionTabs = new ModeTabPanel();
         actionTabs.addTab("File Transfer (64 KB / SHA-256)", fileTransferPanel);
         actionTabs.addTab("Clipboard Sync (UTF-8)", clipboardPanel);
         actionTabs.setMinimumSize(new Dimension(380, 180));
