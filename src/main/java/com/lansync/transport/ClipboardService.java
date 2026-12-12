@@ -15,9 +15,12 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
@@ -30,6 +33,9 @@ import java.util.function.Supplier;
  * auto-overwrite toggling, and anti-echo loop protection.
  */
 public final class ClipboardService {
+
+    public static final int DEFAULT_RATE_LIMIT_MAX_REQUESTS = 15;
+    public static final long DEFAULT_RATE_LIMIT_WINDOW_MS = 30_000L;
 
     public record ClipboardUpdate(
             Instant timestamp,
@@ -59,10 +65,14 @@ public final class ClipboardService {
     private final NetworkEventListener eventListener;
 
     private final AtomicBoolean autoOverwriteEnabled = new AtomicBoolean(true);
+    private final AtomicBoolean requireKnownPeerForAutoOverwrite = new AtomicBoolean(false);
     private final CopyOnWriteArrayList<ClipboardListener> listeners = new CopyOnWriteArrayList<>();
+    private final ConcurrentHashMap<String, Deque<Long>> inboundRequestWindows = new ConcurrentHashMap<>();
     private final ReentrantLock clipboardLock = new ReentrantLock();
 
     private volatile PeerLearnedCallback peerLearnedCallback;
+    private volatile int rateLimitMaxRequests = DEFAULT_RATE_LIMIT_MAX_REQUESTS;
+    private volatile long rateLimitWindowNanos = DEFAULT_RATE_LIMIT_WINDOW_MS * 1_000_000L;
 
     public ClipboardService(
             NodeIdentity localIdentity,
@@ -99,6 +109,27 @@ public final class ClipboardService {
 
     public boolean isAutoOverwriteEnabled() {
         return autoOverwriteEnabled.get();
+    }
+
+    /**
+     * When enabled, automatic OS clipboard overwrite only applies to already-known VERIFIED peers;
+     * first-contact NEW_PEER updates are still displayed in preview for manual copy.
+     */
+    public void setRequireKnownPeerForAutoOverwrite(boolean required) {
+        this.requireKnownPeerForAutoOverwrite.set(required);
+    }
+
+    public boolean isRequireKnownPeerForAutoOverwrite() {
+        return requireKnownPeerForAutoOverwrite.get();
+    }
+
+    /**
+     * Configures per-sender sliding-window rate limit for inbound CLIPBOARD_SYNC frames.
+     * Pass maxRequests <= 0 to disable rate limiting.
+     */
+    public void setInboundRateLimit(int maxRequests, long windowMs) {
+        this.rateLimitMaxRequests = Math.max(0, maxRequests);
+        this.rateLimitWindowNanos = Math.max(1_000L, windowMs) * 1_000_000L;
     }
 
     public void addListener(ClipboardListener listener) {
@@ -182,6 +213,15 @@ public final class ClipboardService {
             emitEvent(NetworkEventType.SECURITY_WARNING, msg.senderUuid(), assessment.warningMessage());
         }
 
+        if (!allowInboundRate(msg.senderUuid())) {
+            String note = "Rate limit exceeded (clipboard flood blocked)";
+            emitEvent(NetworkEventType.SECURITY_WARNING, msg.senderUuid(),
+                    note + " from " + msg.senderName() + " @ " + connection.getRemoteAddress().getHostAddress());
+            emitEvent(NetworkEventType.CLIPBOARD_IGNORED, msg.senderUuid(),
+                    note + " from " + msg.senderName());
+            return;
+        }
+
         PeerLearnedCallback learnedCb = this.peerLearnedCallback;
         if (learnedCb != null) {
             learnedCb.onVerifiedPeerSeen(
@@ -195,6 +235,29 @@ public final class ClipboardService {
         }
 
         int utf8Bytes = msg.textContent().getBytes(StandardCharsets.UTF_8).length;
+
+        if (assessment.hasWarning()) {
+            String note = "Blocked auto-overwrite (security warning: " + assessment.trustLevel() + "; preview only)";
+            emitEvent(NetworkEventType.CLIPBOARD_IGNORED, msg.senderUuid(),
+                    note + " from " + msg.senderName());
+            notifyListeners(new ClipboardUpdate(
+                    Instant.now(), true, msg.senderUuid(), msg.senderName(),
+                    connection.getRemoteAddress(), msg.textContent(), utf8Bytes, false, note
+            ));
+            return;
+        }
+
+        if (requireKnownPeerForAutoOverwrite.get()
+                && assessment.trustLevel() == IdentityVerifier.TrustLevel.NEW_PEER) {
+            String note = "Auto-overwrite blocked for unknown/new peer (preview only)";
+            emitEvent(NetworkEventType.CLIPBOARD_IGNORED, msg.senderUuid(),
+                    "Received clipboard (" + utf8Bytes + " B) from new peer " + msg.senderName() + " - " + note);
+            notifyListeners(new ClipboardUpdate(
+                    Instant.now(), true, msg.senderUuid(), msg.senderName(),
+                    connection.getRemoteAddress(), msg.textContent(), utf8Bytes, false, note
+            ));
+            return;
+        }
 
         if (!presenceManager.shouldAutoOverwriteClipboard()) {
             String note = "Ignored auto-overwrite (Do Not Disturb mode)";
@@ -250,6 +313,26 @@ public final class ClipboardService {
                 Instant.now(), true, msg.senderUuid(), msg.senderName(),
                 connection.getRemoteAddress(), msg.textContent(), utf8Bytes, true, "Applied to System Clipboard"
         ));
+    }
+
+    private boolean allowInboundRate(String senderUuid) {
+        int maxReq = this.rateLimitMaxRequests;
+        if (maxReq <= 0) {
+            return true;
+        }
+        long windowNanos = this.rateLimitWindowNanos;
+        long now = System.nanoTime();
+        Deque<Long> timestamps = inboundRequestWindows.computeIfAbsent(senderUuid, k -> new ArrayDeque<>());
+        synchronized (timestamps) {
+            while (!timestamps.isEmpty() && now - timestamps.peekFirst() > windowNanos) {
+                timestamps.removeFirst();
+            }
+            if (timestamps.size() >= maxReq) {
+                return false;
+            }
+            timestamps.addLast(now);
+            return true;
+        }
     }
 
     private void notifyListeners(ClipboardUpdate update) {

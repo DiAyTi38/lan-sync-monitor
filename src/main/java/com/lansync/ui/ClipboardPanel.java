@@ -36,6 +36,7 @@ public final class ClipboardPanel extends JPanel implements ClipboardService.Cli
     private final ExecutorService backgroundExecutor;
 
     private final JCheckBox autoOverwriteCheck = new JCheckBox("Auto-Overwrite Local Clipboard on LAN Sync", true);
+    private final JCheckBox knownPeersOnlyCheck = new JCheckBox("Known LAN peers only", true);
     private final JLabel statusLabel = new JLabel(
             "Supports UTF-8 Text only (images/files rejected). Max payload: 1 MiB ("
                     + ProtocolConstants.MAX_FRAME_SIZE + " bytes)."
@@ -64,6 +65,11 @@ public final class ClipboardPanel extends JPanel implements ClipboardService.Cli
 
         JPanel toggleRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 0));
         toggleRow.add(autoOverwriteCheck);
+        knownPeersOnlyCheck.setToolTipText(
+                "Blocks silent clipboard overwrite from unrecognized/new peers (text still appears in Preview below)."
+        );
+        clipboardService.setRequireKnownPeerForAutoOverwrite(knownPeersOnlyCheck.isSelected());
+        toggleRow.add(knownPeersOnlyCheck);
 
         statusLabel.setForeground(new Color(71, 85, 105));
         controls.add(actionRow);
@@ -77,8 +83,13 @@ public final class ClipboardPanel extends JPanel implements ClipboardService.Cli
         previewArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
         add(new JScrollPane(previewArea), BorderLayout.CENTER);
 
-        autoOverwriteCheck.addActionListener(e ->
-                clipboardService.setAutoOverwriteEnabled(autoOverwriteCheck.isSelected()));
+        autoOverwriteCheck.addActionListener(e -> {
+            boolean enabled = autoOverwriteCheck.isSelected();
+            clipboardService.setAutoOverwriteEnabled(enabled);
+            knownPeersOnlyCheck.setEnabled(enabled);
+        });
+        knownPeersOnlyCheck.addActionListener(e ->
+                clipboardService.setRequireKnownPeerForAutoOverwrite(knownPeersOnlyCheck.isSelected()));
 
         syncBtn.addActionListener(e -> onSyncClicked());
         copyPreviewBtn.addActionListener(e -> onCopyPreviewClicked());

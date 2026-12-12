@@ -86,4 +86,28 @@ class NodeIdentityTest {
         assertEquals(IdentityVerifier.TrustLevel.NEW_PEER, newPeer.trustLevel());
         assertFalse(newPeer.hasWarning());
     }
+
+    @Test
+    void perPeerNonceCachePreventsCrossPeerEvictionReplay() throws Exception {
+        NodeIdentity alice = NodeIdentity.generate("Alice", "macOS");
+        NodeIdentity mallory = NodeIdentity.generate("Mallory", "Linux");
+        IdentityVerifier verifier = new IdentityVerifier(8, 16);
+
+        byte[] alicePayload = "CLIPBOARD|alice-secret".getBytes(StandardCharsets.UTF_8);
+        long aliceNonce = alice.nextNonce();
+        byte[] aliceSig = alice.sign(alicePayload);
+        verifier.verifyAndRecordNonce(alice.nodeUuid(), alice.publicKeyEncoded(), alicePayload, aliceSig, aliceNonce);
+
+        // Mallory floods far more than maxNoncesPerPeer valid signed messages
+        byte[] malloryPayload = "BEACON|flood".getBytes(StandardCharsets.UTF_8);
+        for (int i = 0; i < 100; i++) {
+            long n = mallory.nextNonce();
+            byte[] sig = mallory.sign(malloryPayload);
+            verifier.verifyAndRecordNonce(mallory.nodeUuid(), mallory.publicKeyEncoded(), malloryPayload, sig, n);
+        }
+
+        // Alice's original nonce must still be cached and rejected on replay
+        assertThrows(ProtocolException.class, () ->
+                verifier.verifyAndRecordNonce(alice.nodeUuid(), alice.publicKeyEncoded(), alicePayload, aliceSig, aliceNonce));
+    }
 }

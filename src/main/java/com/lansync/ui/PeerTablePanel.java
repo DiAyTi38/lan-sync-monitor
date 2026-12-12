@@ -41,9 +41,11 @@ public final class PeerTablePanel extends JPanel implements PeerTableListener {
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault());
 
+    private static final String HIDE_SAME_HOST_BASE_LABEL = "Hide nodes on this machine (remote LAN only)";
+
     private final PeerTableModel model = new PeerTableModel();
     private final JTable table = new JTable(model);
-    private final JCheckBox hideSameHostCheck = new JCheckBox("Hide nodes on this machine (remote LAN only)", true);
+    private final JCheckBox hideSameHostCheck = new JCheckBox(HIDE_SAME_HOST_BASE_LABEL, true);
     private final JLabel offlineBanner = new JLabel(" ");
 
     private volatile Set<InetAddress> localAddresses = NetworkUtils.getAllLocalIpv4Addresses();
@@ -145,12 +147,19 @@ public final class PeerTablePanel extends JPanel implements PeerTableListener {
         boolean hideLocal = hideSameHostCheck.isSelected();
         Set<InetAddress> locals = this.localAddresses;
         List<PeerInfo> visible = new ArrayList<>();
+        int hiddenLocalCount = 0;
         for (PeerInfo peer : latestRawSnapshot) {
-            if (hideLocal && !peer.manual() && locals.contains(peer.address())) {
-                continue;
+            if (!peer.manual() && locals.contains(peer.address())) {
+                if (hideLocal) {
+                    hiddenLocalCount++;
+                    continue;
+                }
             }
             visible.add(peer);
         }
+        hideSameHostCheck.setText(hiddenLocalCount > 0
+                ? HIDE_SAME_HOST_BASE_LABEL + " — " + hiddenLocalCount + " hidden"
+                : HIDE_SAME_HOST_BASE_LABEL);
 
         String prevUuid = selectedPeerUuid;
         updatingSelection = true;

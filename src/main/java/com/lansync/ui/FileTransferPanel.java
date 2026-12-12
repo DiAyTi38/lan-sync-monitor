@@ -2,12 +2,16 @@ package com.lansync.ui;
 
 import com.lansync.protocol.PeerInfo;
 import com.lansync.protocol.PresenceStatus;
+import com.lansync.transport.FileReceivePolicy;
+import com.lansync.transport.FileRiskAssessment;
+import com.lansync.transport.FileSafety;
 import com.lansync.transport.FileTransferListener;
 import com.lansync.transport.FileTransferService;
 import com.lansync.transport.FileTransferSnapshot;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JFileChooser;
 import javax.swing.JLabel;
 import javax.swing.JOptionPane;
@@ -38,6 +42,7 @@ public final class FileTransferPanel extends JPanel implements FileTransferListe
     private final TransferTableModel model = new TransferTableModel();
     private final JTable table = new JTable(model);
     private final JLabel saveDirLabel = new JLabel();
+    private final JComboBox<FileReceivePolicy> policyCombo = new JComboBox<>(FileReceivePolicy.values());
 
     public FileTransferPanel(FileTransferService transferService, Supplier<PeerInfo> selectedPeerSupplier) {
         this.transferService = transferService;
@@ -56,8 +61,22 @@ public final class FileTransferPanel extends JPanel implements FileTransferListe
         buttons.add(saveDirBtn);
         buttons.add(cancelBtn);
 
+        JPanel policyRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        policyRow.add(new JLabel("Receive Policy:"));
+        policyCombo.setSelectedItem(transferService.getReceivePolicy());
+        policyCombo.setToolTipText(
+                "Controls how this node handles incoming executables/scripts. Spoofed Magic Bytes are always blocked."
+        );
+        policyCombo.addActionListener(e -> {
+            if (policyCombo.getSelectedItem() instanceof FileReceivePolicy selected) {
+                transferService.setReceivePolicy(selected);
+            }
+        });
+        policyRow.add(policyCombo);
+
         updateSaveDirLabel(transferService.getSaveDirectory());
         topBar.add(buttons, BorderLayout.NORTH);
+        topBar.add(policyRow, BorderLayout.CENTER);
         topBar.add(saveDirLabel, BorderLayout.SOUTH);
         add(topBar, BorderLayout.NORTH);
 
@@ -102,6 +121,23 @@ public final class FileTransferPanel extends JPanel implements FileTransferListe
         if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
             File selected = chooser.getSelectedFile();
             if (selected != null) {
+                String name = selected.getName();
+                FileRiskAssessment risk = FileSafety.assessFileNameRisk(name, FileSafety.sanitizeFileName(name));
+                if (risk.isHighRisk()) {
+                    int confirm = JOptionPane.showConfirmDialog(
+                            this,
+                            "'" + name + "' is flagged as a HIGH-RISK executable/script file ("
+                                    + risk.summaryText() + ").\n"
+                                    + "The receiver may block or quarantine it based on their security policy.\n\n"
+                                    + "Send this file anyway?",
+                            "Executable File Notice",
+                            JOptionPane.YES_NO_OPTION,
+                            JOptionPane.WARNING_MESSAGE
+                    );
+                    if (confirm != JOptionPane.YES_OPTION) {
+                        return;
+                    }
+                }
                 transferService.sendFileAsync(target, selected.toPath());
             }
         }
@@ -202,7 +238,9 @@ public final class FileTransferPanel extends JPanel implements FileTransferListe
         private static String formatStateDetail(FileTransferSnapshot s) {
             if (s.state() == FileTransferSnapshot.TransferState.COMPLETED && !s.sha256Hex().isEmpty()) {
                 String shortHash = s.sha256Hex().length() > 12 ? s.sha256Hex().substring(0, 12) : s.sha256Hex();
-                return "COMPLETED (SHA-256: " + shortHash + "...)";
+                boolean quarantined = s.statusMessage() != null && s.statusMessage().startsWith("Quarantined");
+                String prefix = quarantined ? "QUARANTINED" : "COMPLETED";
+                return prefix + " (SHA-256: " + shortHash + "...)";
             }
             return s.state() + " - " + (s.statusMessage() == null ? "" : s.statusMessage());
         }

@@ -110,4 +110,66 @@ class TcpServerRouterTest {
             clients.shutdownNow();
         }
     }
+
+    @Test
+    void enforcesConcurrentConnectionLimitsAgainstSlowlorisFlood() throws Exception {
+        List<NetworkEvent> events = new CopyOnWriteArrayList<>();
+        PacketRouter router = new PacketRouter();
+        CountDownLatch twoConnected = new CountDownLatch(2);
+        CountDownLatch releaseHolders = new CountDownLatch(1);
+
+        router.register(TcpFrameType.FILE_REQ, (conn, firstFrame) -> {
+            twoConnected.countDown();
+            try {
+                releaseHolders.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        try (TcpServer server = new TcpServer(router, events::add)) {
+            server.setConnectionLimits(2, 2);
+            int port = server.start(0, InetAddress.getLoopbackAddress());
+
+            ExecutorService pool = Executors.newFixedThreadPool(3);
+            try {
+                var h1 = pool.submit(() -> {
+                    try (TcpConnection c = TcpConnection.connect(InetAddress.getLoopbackAddress(), port)) {
+                        c.writeFrame(TcpFrameType.FILE_REQ, new byte[0]);
+                        releaseHolders.await(5, TimeUnit.SECONDS);
+                    }
+                    return null;
+                });
+                var h2 = pool.submit(() -> {
+                    try (TcpConnection c = TcpConnection.connect(InetAddress.getLoopbackAddress(), port)) {
+                        c.writeFrame(TcpFrameType.FILE_REQ, new byte[0]);
+                        releaseHolders.await(5, TimeUnit.SECONDS);
+                    }
+                    return null;
+                });
+
+                assertTrue(twoConnected.await(3, TimeUnit.SECONDS));
+
+                // 3rd simultaneous connection exceeds per-IP/global cap of 2 and must be rejected immediately
+                try (TcpConnection rejected = TcpConnection.connect(InetAddress.getLoopbackAddress(), port)) {
+                    rejected.setSoTimeout(2_000);
+                    // Wait briefly for server acceptLoop to close the excess socket
+                    long deadline = System.currentTimeMillis() + 2_000;
+                    while (System.currentTimeMillis() < deadline
+                            && events.stream().noneMatch(e -> e.type() == NetworkEventType.SECURITY_WARNING)) {
+                        Thread.sleep(20);
+                    }
+                }
+
+                assertTrue(events.stream().anyMatch(e -> e.type() == NetworkEventType.SECURITY_WARNING
+                        && e.message().contains("concurrent connection limit exceeded")));
+
+                releaseHolders.countDown();
+                h1.get(5, TimeUnit.SECONDS);
+                h2.get(5, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+    }
 }

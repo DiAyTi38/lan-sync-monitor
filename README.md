@@ -7,13 +7,14 @@ Hệ thống khám phá dịch vụ LAN, giám sát độ trễ hai chiều, đ�
 - **Apache Maven 3.9+**
 - **Java Swing thuần** (zero runtime dependencies)
 
-## Kiến trúc & Giao thức
-Xem đặc tả chi tiết định dạng nhị phân UDP (header 6 byte) & TCP (header 10 byte), danh tính tự chứng thực Ed25519, và quy tắc `PresenceStatus` tại [PROTOCOL.md](PROTOCOL.md).
+## Kiến trúc, Giao thức & Bảo mật
+- Đặc tả chi tiết định dạng nhị phân UDP (header 6 byte) & TCP (header 10 byte), danh tính tự chứng thực Ed25519, chính sách tiếp nhận file, và quy tắc `PresenceStatus`: [PROTOCOL.md](PROTOCOL.md).
+- Tổng hợp các lỗ hổng bảo mật đã khắc phục và giới hạn phạm vi (threat model & known limitations): [SECURITY.md](SECURITY.md).
 
 ## Build & Chạy thử
 
 ```bash
-# Chạy toàn bộ 37 unit & integration tests
+# Chạy toàn bộ 47 unit & integration tests
 mvn test
 
 # Đóng gói runnable JAR (target/lan-sync-monitor.jar)

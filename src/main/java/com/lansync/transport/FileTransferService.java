@@ -22,7 +22,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.UUID;
@@ -42,11 +44,18 @@ import java.util.function.Supplier;
 
 /**
  * Reliable dedicated-TCP file transfer service with 64 KB chunking, single-pass streaming SHA-256,
- * Path Traversal protection, atomic .part staging/cleanup, and bidirectional cancellation.
+ * Path Traversal &amp; BiDi/RLO protection, receiver security policies, Magic Bytes spoofing detection,
+ * Quarantine routing, OS-level file hardening, rate limiting, atomic .part staging/cleanup,
+ * and bidirectional cancellation.
  */
 public final class FileTransferService implements Closeable {
 
     private static final long PROGRESS_EMIT_INTERVAL_NANOS = 100_000_000L; // 100ms
+    public static final long DEFAULT_MAX_RECEIVE_FILE_SIZE_BYTES = 2L * 1024 * 1024 * 1024; // 2 GiB
+    public static final int DEFAULT_RATE_LIMIT_MAX_REQUESTS = 10;
+    public static final long DEFAULT_RATE_LIMIT_WINDOW_MS = 30_000L;
+    private static final int MAGIC_PROBE_BYTES = 64;
+    private static final int MAGIC_MIN_READY_BYTES = 8;
 
     private static final class ActiveTransferControl {
         final String transferId;
@@ -76,13 +85,19 @@ public final class FileTransferService implements Closeable {
     private final boolean ownsExecutor;
 
     private final AtomicReference<Path> saveDirectory;
+    private final AtomicReference<FileReceivePolicy> receivePolicy =
+            new AtomicReference<>(FileReceivePolicy.WARN_AND_QUARANTINE);
     private final CopyOnWriteArrayList<FileTransferListener> transferListeners = new CopyOnWriteArrayList<>();
     private final ConcurrentHashMap<String, ActiveTransferControl> activeTransfers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, FileTransferSnapshot> snapshots = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Deque<Long>> inboundRequestWindows = new ConcurrentHashMap<>();
     private final ReentrantLock targetResolveLock = new ReentrantLock();
 
     private volatile FileApprovalHandler approvalHandler = request -> false;
     private volatile PeerLearnedCallback peerLearnedCallback;
+    private volatile long maxReceiveFileSizeBytes = DEFAULT_MAX_RECEIVE_FILE_SIZE_BYTES;
+    private volatile int rateLimitMaxRequests = DEFAULT_RATE_LIMIT_MAX_REQUESTS;
+    private volatile long rateLimitWindowNanos = DEFAULT_RATE_LIMIT_WINDOW_MS * 1_000_000L;
 
     public FileTransferService(
             NodeIdentity localIdentity,
@@ -178,6 +193,39 @@ public final class FileTransferService implements Closeable {
 
     public Path getSaveDirectory() {
         return saveDirectory.get();
+    }
+
+    public void setReceivePolicy(FileReceivePolicy policy) {
+        FileReceivePolicy next = Objects.requireNonNull(policy, "policy must not be null");
+        FileReceivePolicy prev = receivePolicy.getAndSet(next);
+        if (prev != next) {
+            emitEvent(NetworkEventType.NETWORK_CONFIG,
+                    "Inbound file security policy set to: " + next.getDisplayName());
+        }
+    }
+
+    public FileReceivePolicy getReceivePolicy() {
+        return receivePolicy.get();
+    }
+
+    /**
+     * Sets maximum inbound file size in bytes (0 or negative disables the limit).
+     */
+    public void setMaxReceiveFileSizeBytes(long maxBytes) {
+        this.maxReceiveFileSizeBytes = Math.max(0L, maxBytes);
+    }
+
+    public long getMaxReceiveFileSizeBytes() {
+        return maxReceiveFileSizeBytes;
+    }
+
+    /**
+     * Configures per-sender sliding-window rate limit for inbound FILE_REQ frames.
+     * Pass maxRequests <= 0 to disable rate limiting.
+     */
+    public void setInboundRateLimit(int maxRequests, long windowMs) {
+        this.rateLimitMaxRequests = Math.max(0, maxRequests);
+        this.rateLimitWindowNanos = Math.max(1_000L, windowMs) * 1_000_000L;
     }
 
     public void addListener(FileTransferListener listener) {
@@ -393,6 +441,10 @@ public final class FileTransferService implements Closeable {
             if (control.isCancelled()) {
                 return finalizeCancelledOutbound(current, targetPeer, control, totalSent);
             }
+            if (finalAckFuture.isDone() && !finalAckFuture.isCompletedExceptionally()) {
+                String sha256Hex = HexFormat.of().formatHex(sha256.digest());
+                return awaitReceiverVerification(current, targetPeer, control, finalAckFuture, totalSent, sha256Hex);
+            }
             throw e;
         }
     }
@@ -504,11 +556,18 @@ public final class FileTransferService implements Closeable {
         }
 
         String safeFileName = FileSafety.sanitizeFileName(req.fileName());
+        FileRiskAssessment risk = FileSafety.assessFileNameRisk(req.fileName(), safeFileName);
+        FileReceivePolicy activePolicy = receivePolicy.get();
+
         var assessment = identityVerifier.assessSender(
                 req.senderUuid(), req.senderName(), connection.getRemoteAddress(), knownPeersSupplier.get()
         );
         if (assessment.hasWarning()) {
             emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(), assessment.warningMessage());
+        }
+        if (risk.isSpoofingAttempt()) {
+            emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                    "Suspicious filename from " + req.senderName() + ": " + risk.summaryText());
         }
 
         PeerLearnedCallback learnedCb = this.peerLearnedCallback;
@@ -524,7 +583,8 @@ public final class FileTransferService implements Closeable {
         }
 
         emitEvent(NetworkEventType.FILE_REQUESTED, req.senderUuid(),
-                "Incoming file '" + safeFileName + "' (" + req.fileSizeBytes() + " bytes) from "
+                "Incoming file '" + safeFileName + "' (" + req.fileSizeBytes() + " bytes, "
+                        + risk.riskLevel().name() + ") from "
                         + req.senderName() + " @ " + connection.getRemoteAddress().getHostAddress());
 
         FileTransferSnapshot current = new FileTransferSnapshot(
@@ -543,6 +603,18 @@ public final class FileTransferService implements Closeable {
         );
         publishSnapshot(current);
 
+        if (!allowInboundRequestRate(req.senderUuid())) {
+            String reason = "Rate limit exceeded: too many incoming file requests from peer";
+            connection.writeFrame(TcpFrameType.FILE_RESPONSE,
+                    FileTransferCodec.encodeFileResponse(req.transferId(), false, reason));
+            updateState(current, FileTransferSnapshot.TransferState.REJECTED, reason, 0L, 0.0, "");
+            emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                    "Rate-limited FILE_REQ '" + safeFileName + "' from " + req.senderName());
+            emitEvent(NetworkEventType.FILE_REJECTED, req.senderUuid(),
+                    "Auto-rejected '" + safeFileName + "' (" + reason + ")");
+            return;
+        }
+
         if (presenceManager.shouldAutoRejectFileRequest()) {
             String reason = "Peer is in Do Not Disturb mode";
             connection.writeFrame(TcpFrameType.FILE_RESPONSE,
@@ -550,6 +622,18 @@ public final class FileTransferService implements Closeable {
             updateState(current, FileTransferSnapshot.TransferState.REJECTED, reason, 0L, 0.0, "");
             emitEvent(NetworkEventType.FILE_REJECTED, req.senderUuid(),
                     "Auto-rejected '" + safeFileName + "' (" + reason + ")");
+            return;
+        }
+
+        String policyRejection = FileSafety.evaluatePolicyBeforeApproval(activePolicy, risk);
+        if (policyRejection != null) {
+            connection.writeFrame(TcpFrameType.FILE_RESPONSE,
+                    FileTransferCodec.encodeFileResponse(req.transferId(), false, policyRejection));
+            updateState(current, FileTransferSnapshot.TransferState.REJECTED, policyRejection, 0L, 0.0, "");
+            emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                    "Policy blocked '" + safeFileName + "': " + policyRejection);
+            emitEvent(NetworkEventType.FILE_REJECTED, req.senderUuid(),
+                    "Auto-rejected '" + safeFileName + "': " + policyRejection);
             return;
         }
 
@@ -567,6 +651,20 @@ public final class FileTransferService implements Closeable {
             return;
         }
 
+        long maxAllowed = this.maxReceiveFileSizeBytes;
+        if (maxAllowed > 0 && req.fileSizeBytes() > maxAllowed) {
+            String reason = "File exceeds receiver maximum size limit ("
+                    + req.fileSizeBytes() + " B > " + maxAllowed + " B)";
+            connection.writeFrame(TcpFrameType.FILE_RESPONSE,
+                    FileTransferCodec.encodeFileResponse(req.transferId(), false, reason));
+            updateState(current, FileTransferSnapshot.TransferState.REJECTED, reason, 0L, 0.0, "");
+            emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                    "Rejected oversized file '" + safeFileName + "': " + reason);
+            emitEvent(NetworkEventType.FILE_REJECTED, req.senderUuid(),
+                    "Auto-rejected '" + safeFileName + "': " + reason);
+            return;
+        }
+
         IncomingFileRequest approvalReq = new IncomingFileRequest(
                 req.transferId(),
                 req.senderUuid(),
@@ -576,7 +674,9 @@ public final class FileTransferService implements Closeable {
                 connection.getRemoteAddress(),
                 safeFileName,
                 req.fileSizeBytes(),
-                assessment
+                assessment,
+                risk,
+                activePolicy
         );
 
         boolean accepted = approvalHandler.requestApproval(approvalReq);
@@ -598,13 +698,35 @@ public final class FileTransferService implements Closeable {
         current = updateState(current, FileTransferSnapshot.TransferState.TRANSFERRING,
                 "Receiving chunks...", 0L, 0.0, "");
 
-        receiveInboundStream(connection, req, safeFileName, current);
+        receiveInboundStream(connection, req, safeFileName, risk, activePolicy, current);
+    }
+
+    private boolean allowInboundRequestRate(String senderUuid) {
+        int maxReq = this.rateLimitMaxRequests;
+        if (maxReq <= 0) {
+            return true;
+        }
+        long windowNanos = this.rateLimitWindowNanos;
+        long now = System.nanoTime();
+        Deque<Long> timestamps = inboundRequestWindows.computeIfAbsent(senderUuid, k -> new ArrayDeque<>());
+        synchronized (timestamps) {
+            while (!timestamps.isEmpty() && now - timestamps.peekFirst() > windowNanos) {
+                timestamps.removeFirst();
+            }
+            if (timestamps.size() >= maxReq) {
+                return false;
+            }
+            timestamps.addLast(now);
+            return true;
+        }
     }
 
     private void receiveInboundStream(
             TcpConnection connection,
             FileTransferCodec.FileReqPayload req,
             String safeFileName,
+            FileRiskAssessment risk,
+            FileReceivePolicy activePolicy,
             FileTransferSnapshot current
     ) throws IOException {
         Path saveDir = saveDirectory.get();
@@ -618,6 +740,11 @@ public final class FileTransferService implements Closeable {
         boolean committed = false;
         long startNano = System.nanoTime();
         long lastEmitNano = startNano;
+
+        byte[] headerProbe = new byte[MAGIC_PROBE_BYTES];
+        int headerProbeLen = 0;
+        boolean headerInspected = false;
+        boolean routeToQuarantine = (activePolicy == FileReceivePolicy.WARN_AND_QUARANTINE) && risk.isHighRisk();
 
         OutputStream out = null;
         try {
@@ -638,6 +765,35 @@ public final class FileTransferService implements Closeable {
                         if (bytesReceived + chunk.data().length > req.fileSizeBytes()) {
                             throw new ProtocolException("Received bytes exceed declared fileSizeBytes");
                         }
+
+                        if (!headerInspected && headerProbeLen < MAGIC_PROBE_BYTES) {
+                            int copyLen = Math.min(chunk.data().length, MAGIC_PROBE_BYTES - headerProbeLen);
+                            System.arraycopy(chunk.data(), 0, headerProbe, headerProbeLen, copyLen);
+                            headerProbeLen += copyLen;
+                            if (headerProbeLen >= MAGIC_MIN_READY_BYTES
+                                    || bytesReceived + chunk.data().length == req.fileSizeBytes()) {
+                                headerInspected = true;
+                                var inspection = FileSignatureInspector.inspect(
+                                        safeFileName, headerProbe, headerProbeLen, activePolicy
+                                );
+                                if (inspection.shouldAbort()) {
+                                    String reason = inspection.detailMessage();
+                                    updateState(current, FileTransferSnapshot.TransferState.FAILED,
+                                            reason, bytesReceived, 0.0, "");
+                                    sendFinalAckQuietly(connection, req.transferId(), false, reason);
+                                    emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                                            "Blocked inbound file '" + safeFileName + "': " + reason);
+                                    return;
+                                }
+                                if (inspection.requiresQuarantine()) {
+                                    routeToQuarantine = true;
+                                    emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                                            "Content inspection flagged '" + safeFileName + "': "
+                                                    + inspection.detailMessage());
+                                }
+                            }
+                        }
+
                         out.write(chunk.data());
                         sha256.update(chunk.data());
                         bytesReceived += chunk.data().length;
@@ -661,6 +817,25 @@ public final class FileTransferService implements Closeable {
                         out.close();
                         out = null;
 
+                        if (!headerInspected && headerProbeLen > 0) {
+                            headerInspected = true;
+                            var inspection = FileSignatureInspector.inspect(
+                                    safeFileName, headerProbe, headerProbeLen, activePolicy
+                            );
+                            if (inspection.shouldAbort()) {
+                                String reason = inspection.detailMessage();
+                                updateState(current, FileTransferSnapshot.TransferState.FAILED,
+                                        reason, bytesReceived, 0.0, "");
+                                sendFinalAckQuietly(connection, req.transferId(), false, reason);
+                                emitEvent(NetworkEventType.SECURITY_WARNING, req.senderUuid(),
+                                        "Blocked inbound file '" + safeFileName + "': " + reason);
+                                return;
+                            }
+                            if (inspection.requiresQuarantine()) {
+                                routeToQuarantine = true;
+                            }
+                        }
+
                         if (bytesReceived != req.fileSizeBytes() || end.totalBytesSent() != bytesReceived) {
                             String reason = "Incomplete file: expected " + req.fileSizeBytes()
                                     + " bytes, received " + bytesReceived;
@@ -683,18 +858,28 @@ public final class FileTransferService implements Closeable {
                             return;
                         }
 
+                        Path targetDir = routeToQuarantine ? FileSafety.resolveQuarantineDir(saveDir) : saveDir;
                         Path finalPath;
                         targetResolveLock.lock();
                         try {
-                            finalPath = FileSafety.resolveUniqueTarget(saveDir, safeFileName);
+                            finalPath = FileSafety.resolveUniqueTarget(targetDir, safeFileName);
                             FileSafety.movePartToFinal(partPath, finalPath);
                             committed = true;
                         } finally {
                             targetResolveLock.unlock();
                         }
 
-                        sendFinalAckQuietly(connection, req.transferId(), true, "SHA-256 verified");
+                        FileSafety.HardeningResult hardening = FileSafety.hardenReceivedFile(finalPath);
+
+                        String ackMsg = routeToQuarantine
+                                ? "SHA-256 verified (saved to Quarantine)"
+                                : "SHA-256 verified";
+                        sendFinalAckQuietly(connection, req.transferId(), true, ackMsg);
+
                         double avgSpeed = computeSpeedBytesPerSec(bytesReceived, startNano, System.nanoTime());
+                        String completionDetail = routeToQuarantine
+                                ? "Quarantined [" + hardening.summary() + "] & SHA-256 verified"
+                                : "Completed [" + hardening.summary() + "] & SHA-256 verified";
                         FileTransferSnapshot done = new FileTransferSnapshot(
                                 req.transferId(),
                                 FileTransferSnapshot.Direction.RECEIVE,
@@ -705,13 +890,15 @@ public final class FileTransferService implements Closeable {
                                 bytesReceived,
                                 avgSpeed,
                                 FileTransferSnapshot.TransferState.COMPLETED,
-                                "Completed & SHA-256 verified",
+                                completionDetail,
                                 actualHex,
                                 finalPath
                         );
                         publishSnapshot(done);
                         emitEvent(NetworkEventType.FILE_HASH_OK, req.senderUuid(),
-                                "Received '" + finalPath.getFileName() + "' (SHA-256 OK: " + actualHex + ")");
+                                "Received '" + finalPath.getFileName() + "'"
+                                        + (routeToQuarantine ? " -> Quarantine/" : "")
+                                        + " (" + hardening.summary() + ", SHA-256 OK: " + actualHex + ")");
                         return;
                     }
                     case FILE_CANCEL -> {

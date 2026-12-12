@@ -8,10 +8,14 @@ import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Verifies peer cryptographic signatures, blocks replayed nonces, and cross-checks
- * sender identity against known peers in NeighborTable.
+ * Verifies peer cryptographic signatures, blocks replayed nonces using a per-peer
+ * isolated anti-replay cache (preventing cross-peer cache eviction attacks), and
+ * cross-checks sender identity against known peers in NeighborTable.
  */
 public final class IdentityVerifier {
+
+    public static final int DEFAULT_MAX_NONCES_PER_PEER = 256;
+    public static final int DEFAULT_MAX_TRACKED_PEERS = 256;
 
     public enum TrustLevel {
         VERIFIED,
@@ -26,29 +30,39 @@ public final class IdentityVerifier {
         }
     }
 
-    private final int maxCacheSize;
+    private final int maxNoncesPerPeer;
+    private final int maxTrackedPeers;
     private final ReentrantLock cacheLock = new ReentrantLock();
-    private final Map<String, Boolean> seenNonces;
+    private final Map<String, Map<Long, Boolean>> seenNoncesByPeer;
 
     public IdentityVerifier() {
-        this(ProtocolConstants.NONCE_CACHE_MAX_SIZE);
+        this(DEFAULT_MAX_NONCES_PER_PEER, DEFAULT_MAX_TRACKED_PEERS);
     }
 
-    public IdentityVerifier(int maxCacheSize) {
-        if (maxCacheSize <= 0) {
-            throw new IllegalArgumentException("maxCacheSize must be > 0");
+    public IdentityVerifier(int maxNoncesPerPeer) {
+        this(maxNoncesPerPeer, DEFAULT_MAX_TRACKED_PEERS);
+    }
+
+    public IdentityVerifier(int maxNoncesPerPeer, int maxTrackedPeers) {
+        if (maxNoncesPerPeer <= 0) {
+            throw new IllegalArgumentException("maxNoncesPerPeer must be > 0");
         }
-        this.maxCacheSize = maxCacheSize;
-        this.seenNonces = new LinkedHashMap<>(128, 0.75f, false) {
+        if (maxTrackedPeers <= 0) {
+            throw new IllegalArgumentException("maxTrackedPeers must be > 0");
+        }
+        this.maxNoncesPerPeer = maxNoncesPerPeer;
+        this.maxTrackedPeers = maxTrackedPeers;
+        // accessOrder = true keeps actively communicating peers resident against idle churn
+        this.seenNoncesByPeer = new LinkedHashMap<>(64, 0.75f, true) {
             @Override
-            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                return size() > IdentityVerifier.this.maxCacheSize;
+            protected boolean removeEldestEntry(Map.Entry<String, Map<Long, Boolean>> eldest) {
+                return size() > IdentityVerifier.this.maxTrackedPeers;
             }
         };
     }
 
     /**
-     * Validates self-certifying UUID binding, Ed25519 signature, and anti-replay nonce uniqueness.
+     * Validates self-certifying UUID binding, Ed25519 signature, and per-peer anti-replay nonce uniqueness.
      */
     public void verifyAndRecordNonce(
             String senderUuid,
@@ -59,16 +73,26 @@ public final class IdentityVerifier {
     ) throws ProtocolException {
         NodeIdentity.verifySignature(senderUuid, publicKeyEncoded, canonicalPayload, signatureBytes);
 
-        String cacheKey = senderUuid + ":" + nonce;
         cacheLock.lock();
         try {
-            if (seenNonces.containsKey(cacheKey)) {
+            Map<Long, Boolean> peerNonces = seenNoncesByPeer.computeIfAbsent(senderUuid, k -> createPeerNonceMap());
+            if (peerNonces.containsKey(nonce)) {
                 throw new ProtocolException("Replayed nonce detected for peer " + senderUuid);
             }
-            seenNonces.put(cacheKey, Boolean.TRUE);
+            peerNonces.put(nonce, Boolean.TRUE);
         } finally {
             cacheLock.unlock();
         }
+    }
+
+    private Map<Long, Boolean> createPeerNonceMap() {
+        int initialCap = Math.min(64, Math.max(16, maxNoncesPerPeer));
+        return new LinkedHashMap<>(initialCap, 0.75f, false) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, Boolean> eldest) {
+                return size() > IdentityVerifier.this.maxNoncesPerPeer;
+            }
+        };
     }
 
     /**

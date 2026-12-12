@@ -339,4 +339,204 @@ class FileTransferServiceTest {
             assertEquals(0, promptCalls.get(), "Must reject insufficient disk space before prompting user");
         }
     }
+
+    @Test
+    void routesAcceptedExecutableToQuarantineAndHardensFile(@TempDir Path tempDir) throws Exception {
+        Path sendDir = Files.createDirectory(tempDir.resolve("send"));
+        Path saveDir = Files.createDirectory(tempDir.resolve("save"));
+        Path exeFile = sendDir.resolve("installer.exe");
+        byte[] pePayload = new byte[]{0x4D, 0x5A, (byte) 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00};
+        Files.write(exeFile, pePayload);
+
+        NodeIdentity senderId = NodeIdentity.generate("Sender", "Windows 11");
+        NodeIdentity receiverId = NodeIdentity.generate("Receiver", "macOS");
+        PacketRouter router = new PacketRouter();
+        List<IncomingFileRequest> capturedRequests = new CopyOnWriteArrayList<>();
+
+        try (TcpServer server = new TcpServer(router, null);
+             FileTransferService receiver = new FileTransferService(
+                     receiverId, server::getLocalPort, () -> 5002, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), saveDir, null);
+             FileTransferService sender = new FileTransferService(
+                     senderId, () -> 5101, () -> 5102, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), sendDir, null)) {
+
+            receiver.registerOn(router);
+            receiver.setReceivePolicy(FileReceivePolicy.WARN_AND_QUARANTINE);
+            receiver.setApprovalHandler(req -> {
+                capturedRequests.add(req);
+                return true;
+            });
+            int port = server.start(0);
+
+            PeerInfo target = new PeerInfo(
+                    receiverId.nodeUuid(), "Receiver", "macOS",
+                    java.net.InetAddress.getLoopbackAddress(), port, 5002,
+                    PresenceStatus.AVAILABLE, System.nanoTime(), false, -1, 0, receiverId.publicKeyBase64()
+            );
+
+            FileTransferSnapshot snap = sender.sendFileAsync(target, exeFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.COMPLETED, snap.state());
+            assertEquals(1, capturedRequests.size());
+            assertTrue(capturedRequests.get(0).requiresElevatedConfirmation());
+            assertTrue(capturedRequests.get(0).willQuarantineOnAccept());
+
+            Path quarantined = saveDir.resolve(FileSafety.QUARANTINE_FOLDER_NAME).resolve("installer.exe");
+            assertTrue(Files.exists(quarantined), "Executable must land in Quarantine/");
+            assertFalse(Files.exists(saveDir.resolve("installer.exe")), "Executable must not land directly in saveDir");
+            assertArrayEquals(pePayload, Files.readAllBytes(quarantined));
+        }
+    }
+
+    @Test
+    void enforcesStrictPoliciesBeforePromptingUser(@TempDir Path tempDir) throws Exception {
+        Path sendDir = Files.createDirectory(tempDir.resolve("send"));
+        Path saveDir = Files.createDirectory(tempDir.resolve("save"));
+        Path exeFile = sendDir.resolve("tool.exe");
+        Files.write(exeFile, new byte[]{0x4D, 0x5A, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05});
+        Path zipFile = sendDir.resolve("bundle.zip");
+        Files.write(zipFile, new byte[]{0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00});
+
+        NodeIdentity senderId = NodeIdentity.generate("Sender", "Windows 11");
+        NodeIdentity receiverId = NodeIdentity.generate("Receiver", "macOS");
+        PacketRouter router = new PacketRouter();
+        List<NetworkEvent> events = new CopyOnWriteArrayList<>();
+        AtomicInteger promptCount = new AtomicInteger(0);
+
+        try (TcpServer server = new TcpServer(router, events::add);
+             FileTransferService receiver = new FileTransferService(
+                     receiverId, server::getLocalPort, () -> 5002, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), saveDir, events::add);
+             FileTransferService sender = new FileTransferService(
+                     senderId, () -> 5101, () -> 5102, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), sendDir, null)) {
+
+            receiver.registerOn(router);
+            receiver.setApprovalHandler(req -> {
+                promptCount.incrementAndGet();
+                return true;
+            });
+            int port = server.start(0);
+            PeerInfo target = new PeerInfo(
+                    receiverId.nodeUuid(), "Receiver", "macOS",
+                    java.net.InetAddress.getLoopbackAddress(), port, 5002,
+                    PresenceStatus.AVAILABLE, System.nanoTime(), false, -1, 0, receiverId.publicKeyBase64()
+            );
+
+            // 1. BLOCK_EXECUTABLES rejects .exe without prompting
+            receiver.setReceivePolicy(FileReceivePolicy.BLOCK_EXECUTABLES);
+            FileTransferSnapshot exeBlocked = sender.sendFileAsync(target, exeFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.REJECTED, exeBlocked.state());
+            assertEquals(0, promptCount.get());
+
+            // 2. SAFE_ALLOWLIST_ONLY rejects .zip without prompting
+            receiver.setReceivePolicy(FileReceivePolicy.SAFE_ALLOWLIST_ONLY);
+            FileTransferSnapshot zipBlocked = sender.sendFileAsync(target, zipFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.REJECTED, zipBlocked.state());
+            assertEquals(0, promptCount.get());
+            assertTrue(events.stream().anyMatch(e -> e.type() == NetworkEventType.SECURITY_WARNING));
+        }
+    }
+
+    @Test
+    void abortsSpoofedExecutableDisguisedAsPdfEvenAcrossSmallChunks(@TempDir Path tempDir) throws Exception {
+        Path saveDir = Files.createDirectory(tempDir.resolve("save"));
+        NodeIdentity senderId = NodeIdentity.generate("Attacker", "Windows 11");
+        NodeIdentity receiverId = NodeIdentity.generate("Victim", "macOS");
+        PacketRouter router = new PacketRouter();
+        List<NetworkEvent> events = new CopyOnWriteArrayList<>();
+
+        try (TcpServer server = new TcpServer(router, events::add);
+             FileTransferService receiver = new FileTransferService(
+                     receiverId, server::getLocalPort, () -> 5002, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), saveDir, events::add)) {
+
+            receiver.registerOn(router);
+            receiver.setReceivePolicy(FileReceivePolicy.WARN_AND_QUARANTINE);
+            receiver.setApprovalHandler(req -> true);
+            int port = server.start(0);
+
+            String transferId = UUID.randomUUID().toString();
+            byte[] disguisedPe = new byte[]{0x4D, 0x5A, (byte) 0x90, 0x00, 0x03, 0x00, 0x00, 0x00, 0x04, 0x00};
+
+            // Split into tiny 2-byte chunks to verify chunk-splitting cannot evade magic bytes inspection
+            try (TcpConnection conn = TcpConnection.connect(java.net.InetAddress.getLoopbackAddress(), port)) {
+                conn.writeFrame(TcpFrameType.FILE_REQ, FileTransferCodec.encodeFileReq(
+                        senderId, 5101, 5102, transferId, "invoice.pdf", disguisedPe.length
+                ));
+                var acceptFrame = conn.readFrame();
+                assertTrue(FileTransferCodec.decodeFileResponse(acceptFrame.payload()).accepted());
+
+                int seq = 0;
+                for (int off = 0; off < 8; off += 2) {
+                    byte[] slice = new byte[]{disguisedPe[off], disguisedPe[off + 1]};
+                    conn.writeFrame(TcpFrameType.FILE_CHUNK,
+                            FileTransferCodec.encodeFileChunk(transferId, seq++, slice, slice.length));
+                }
+
+                var rejectFrame = conn.readFrame();
+                assertEquals(TcpFrameType.FILE_RESPONSE, rejectFrame.type());
+                var resp = FileTransferCodec.decodeFileResponse(rejectFrame.payload());
+                assertFalse(resp.accepted());
+                assertTrue(resp.reason().contains("Extension spoofing detected"));
+            }
+
+            assertTrue(events.stream().anyMatch(e -> e.type() == NetworkEventType.SECURITY_WARNING
+                    && e.message().contains("Extension spoofing detected")));
+            try (var stream = Files.list(saveDir)) {
+                assertEquals(0, stream.count(), "Spoofed .part file must be deleted immediately");
+            }
+        }
+    }
+
+    @Test
+    void enforcesMaxReceiveFileSizeAndInboundRateLimit(@TempDir Path tempDir) throws Exception {
+        Path sendDir = Files.createDirectory(tempDir.resolve("send"));
+        Path saveDir = Files.createDirectory(tempDir.resolve("save"));
+        Path smallFile = sendDir.resolve("hello.txt");
+        Files.writeString(smallFile, "1234567890");
+
+        NodeIdentity senderId = NodeIdentity.generate("Spammer", "Linux");
+        NodeIdentity receiverId = NodeIdentity.generate("Receiver", "macOS");
+        PacketRouter router = new PacketRouter();
+        AtomicInteger promptCalls = new AtomicInteger(0);
+
+        try (TcpServer server = new TcpServer(router, null);
+             FileTransferService receiver = new FileTransferService(
+                     receiverId, server::getLocalPort, () -> 5002, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), saveDir, null);
+             FileTransferService sender = new FileTransferService(
+                     senderId, () -> 5101, () -> 5102, List::of,
+                     new PresenceManager(null), new IdentityVerifier(), sendDir, null)) {
+
+            receiver.registerOn(router);
+            receiver.setMaxReceiveFileSizeBytes(5); // 5 bytes max
+            receiver.setInboundRateLimit(2, 30_000L);
+            receiver.setApprovalHandler(req -> {
+                promptCalls.incrementAndGet();
+                return false;
+            });
+            int port = server.start(0);
+
+            PeerInfo target = new PeerInfo(
+                    receiverId.nodeUuid(), "Receiver", "macOS",
+                    java.net.InetAddress.getLoopbackAddress(), port, 5002,
+                    PresenceStatus.AVAILABLE, System.nanoTime(), false, -1, 0, receiverId.publicKeyBase64()
+            );
+
+            // Request 1 & 2 hit max file size (still counted by rate limiter), never prompting user
+            FileTransferSnapshot r1 = sender.sendFileAsync(target, smallFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.REJECTED, r1.state());
+            assertTrue(r1.statusMessage().contains("maximum size limit"));
+
+            FileTransferSnapshot r2 = sender.sendFileAsync(target, smallFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.REJECTED, r2.state());
+
+            // Request 3 hits sliding-window rate limit
+            FileTransferSnapshot r3 = sender.sendFileAsync(target, smallFile).get(10, TimeUnit.SECONDS);
+            assertEquals(FileTransferSnapshot.TransferState.REJECTED, r3.state());
+            assertTrue(r3.statusMessage().contains("Rate limit exceeded"));
+            assertEquals(0, promptCalls.get());
+        }
+    }
 }

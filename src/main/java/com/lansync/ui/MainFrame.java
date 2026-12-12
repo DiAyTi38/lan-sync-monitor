@@ -41,7 +41,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Main Java Swing dashboard integrating Discovery, Latency/Presence Monitoring,
@@ -50,7 +50,10 @@ import java.util.concurrent.Executors;
 public final class MainFrame extends JFrame {
 
     private final NodeIdentity identity;
-    private final ExecutorService sharedExecutor = Executors.newCachedThreadPool();
+    private final ExecutorService sharedExecutor =
+            TcpServer.createBoundedDaemonExecutor(TcpServer.DEFAULT_MAX_CONCURRENT_CONNECTIONS);
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
+    private final Thread shutdownHook;
     private final NetworkEventLogPanel logPanel = new NetworkEventLogPanel();
     private final PresenceManager presenceManager;
     private final TcpServer tcpServer;
@@ -137,6 +140,9 @@ public final class MainFrame extends JFrame {
         wireListeners();
         buildLayout(tcpPort, udpPort, initialIf);
         discoveryService.start();
+
+        this.shutdownHook = new Thread(() -> closeResources(false), "lanp-gui-shutdown");
+        Runtime.getRuntime().addShutdownHook(this.shutdownHook);
 
         setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
         addWindowListener(new WindowAdapter() {
@@ -344,6 +350,18 @@ public final class MainFrame extends JFrame {
 
     public void shutdown() {
         try {
+            Runtime.getRuntime().removeShutdownHook(shutdownHook);
+        } catch (IllegalStateException ignored) {
+            // JVM is already shutting down
+        }
+        closeResources(true);
+    }
+
+    private void closeResources(boolean exitJvm) {
+        if (!shuttingDown.compareAndSet(false, true)) {
+            return;
+        }
+        try {
             discoveryService.close();
         } catch (IOException ignored) {
         }
@@ -358,6 +376,9 @@ public final class MainFrame extends JFrame {
         } catch (IOException ignored) {
         }
         sharedExecutor.shutdownNow();
-        dispose();
+        if (exitJvm) {
+            dispose();
+            System.exit(0);
+        }
     }
 }
